@@ -2,8 +2,8 @@ import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import {
 	SafeMultiChainSigAccountV1 as SafeAccount,
 	MetaTransaction,
-	SocialRecoveryModule,
-	SocialRecoveryModuleGracePeriodSelector
+	SocialRecoveryModuleV1,
+	SocialRecoveryModuleGracePeriodSelectorV1
 } from "abstractionkit";
 import { generatePrivateKey, privateKeyToAddress } from "viem/accounts";
 
@@ -83,7 +83,7 @@ function AccountCard({ passkey }: { passkey: PasskeyLocalStorageFormat }) {
 		[passkey.pubkeyCoordinates],
 	);
 
-	const socialRecoveryModule = useMemo(() => new SocialRecoveryModule(SocialRecoveryModuleGracePeriodSelector.After3Minutes), []);
+	const socialRecoveryModule = useMemo(() => new SocialRecoveryModuleV1(SocialRecoveryModuleGracePeriodSelectorV1.After3Minutes), []);
 
 	// Read owners from EVERY chain in parallel — chains can drift apart if a
 	// past multichain operation succeeded on some chains and failed on others.
