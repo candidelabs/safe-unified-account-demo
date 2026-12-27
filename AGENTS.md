@@ -111,7 +111,7 @@ Two chain models — see `src/logic/chains.ts`:
 
 | Package | Purpose |
 |---------|---------|
-| `abstractionkit` (^0.3.7) | Safe Unified Account SDK — account management, multichain signing, paymaster, social recovery |
+| `abstractionkit` (2.2.0) | Safe Unified Account SDK — account management, multichain signing, paymaster, social recovery |
 | `ox` (^0.8.4) | WebAuthn P-256 credential creation and signing (`ox/WebAuthnP256`) |
 | `viem` (^2.31.7) | Random address generation (`generatePrivateKey` + `privateKeyToAddress` from `viem/accounts`); `encodeFunctionData` for SpokePool calldata |
 
@@ -175,8 +175,8 @@ safeAccount.getOwners(rpc)
 ### Social Recovery / Guardians (AccountCard.tsx — Guardians tab)
 
 ```typescript
-const socialRecoveryModule = new SocialRecoveryModule(
-  SocialRecoveryModuleGracePeriodSelector.After3Minutes
+const socialRecoveryModule = new SocialRecoveryModuleV1(
+  SocialRecoveryModuleGracePeriodSelectorV1.After3Minutes
 );
 
 // Auto-enable module on first guardian add
