@@ -1,10 +1,11 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   SafeMultiChainSigAccountV1 as SafeAccount,
+  type SendUseroperationResponse,
 } from 'abstractionkit';
 
 import type { PasskeyLocalStorageFormat } from '../logic/passkeys';
-import { signAndSendMultiChainUserOps } from '../logic/userOp';
+import { signAndSendMultiChainUserOps, waitForReceipt } from '../logic/userOp';
 import { accountChains, destinationChains, tokenSymbol } from '../logic/chains';
 import { ChainIcon } from './ChainIcon';
 import { TokenIcon } from './TokenIcon';
@@ -29,10 +30,19 @@ interface ChainResult {
   depositId?: bigint;
   fillTxHash?: string;
   error?: string;
+  // Submitted, but no receipt yet: the op may still land.
+  unconfirmed?: boolean;
   type: 'local-transfer' | 'bridge';
   delivering?: boolean;
   delivered?: boolean;
   expired?: boolean;
+}
+
+interface SubmittedOp {
+  resultIndex: number;  // index into chainResults
+  chainIndex: number;
+  type: ResolvedLeg['type'];
+  response: SendUseroperationResponse;
 }
 
 const ADDRESS_REGEX = /^0x[0-9a-fA-F]{40}$/;
@@ -84,6 +94,7 @@ function TransferCard({ passkey }: { passkey: PasskeyLocalStorageFormat }) {
   const [error, setError] = useState<string>();
   const [legs, setLegs] = useState<ResolvedLeg[]>([]);
   const [chainResults, setChainResults] = useState<ChainResult[]>([]);
+  const submittedOpsRef = useRef<SubmittedOp[]>([]);
   const [loadingBalances, setLoadingBalances] = useState(false);
   const [manualTab, setManualTab] = useState<'send' | 'receive' | null>(null);
   const [debugFetchError, setDebugFetchError] = useState<string | null>(null);
@@ -175,6 +186,75 @@ function TransferCard({ passkey }: { passkey: PasskeyLocalStorageFormat }) {
     });
   };
 
+  // Follow submitted ops to inclusion, then bridge legs to delivery. Never
+  // rejects: once ops are submitted, falling back to the form would invite a
+  // double send.
+  const trackOps = async (ops: SubmittedOp[]) => {
+    setStep('pending');
+
+    const deposits = await Promise.all(
+      ops.map(async ({ resultIndex, chainIndex, type, response }) => {
+        const receipt = await waitForReceipt(response);
+        if (receipt == null) {
+          updateChainResult(resultIndex, { unconfirmed: true });
+          return null;
+        }
+        if (!receipt.success) {
+          updateChainResult(resultIndex, { error: 'Execution failed' });
+          return null;
+        }
+        updateChainResult(resultIndex, { txHash: receipt.receipt.transactionHash });
+        if (type !== 'bridge') return null;
+
+        const sourceChain = accountChains[chainIndex];
+        try {
+          const depositId = extractDepositIdFromLogs(
+            receipt.receipt.logs,
+            sourceChain.spokePoolAddress,
+          );
+          updateChainResult(resultIndex, { depositId, delivering: true });
+          return { resultIndex, depositId, originChainId: sourceChain.chainId };
+        } catch (e) {
+          updateChainResult(resultIndex, {
+            error: `Could not extract Across depositId: ${(e as Error).message}`,
+          });
+          return null;
+        }
+      }),
+    );
+
+    const pendingDeposits = deposits.flatMap((d) => (d ? [d] : []));
+    if (pendingDeposits.length > 0) {
+      setStep('delivering');
+      await Promise.all(
+        pendingDeposits.map(async ({ resultIndex, depositId, originChainId }) => {
+          try {
+            const status = await waitForDeposit(originChainId, depositId);
+            updateChainResult(resultIndex, {
+              delivering: false,
+              delivered: status.status === 'filled',
+              expired: status.status === 'expired',
+              fillTxHash: status.fillTxHash,
+            });
+          } catch (e) {
+            // The deposit is on chain; only the status lookup failed.
+            console.warn('Across status check failed:', e);
+            updateChainResult(resultIndex, { delivering: false });
+          }
+        }),
+      );
+    }
+
+    setStep('success');
+    await fetchBalances();
+  };
+
+  const handleCheckAgain = async () => {
+    const ops = submittedOpsRef.current.filter((op) => chainResults[op.resultIndex].unconfirmed);
+    ops.forEach((op) => updateChainResult(op.resultIndex, { unconfirmed: false }));
+    await trackOps(ops);
+  };
+
   const handleConfirm = async () => {
     if (!parsedAmount) return;
     setStep('preparing');
@@ -230,7 +310,6 @@ function TransferCard({ passkey }: { passkey: PasskeyLocalStorageFormat }) {
         safeAccount,
       );
 
-      setStep('pending');
       setChainResults(
         plans.map((plan, i) => {
           const r = results[i];
@@ -243,64 +322,17 @@ function TransferCard({ passkey }: { passkey: PasskeyLocalStorageFormat }) {
         }),
       );
 
-      // Track per-leg depositIds in a local map so the delivery-wait phase
-      // can read them without reaching back into React state.
-      const legDeposits = new Map<number, { depositId: bigint; originChainId: bigint }>();
-
-      const inclusionPromises = results.map((r, i) => {
-        if (r.status !== 'sent') return Promise.resolve();
-        return r.response.included().then((receipt) => {
-          const plan = plans[i];
-          const leg = legs.find((l) => l.chainIndex === plan.chainIndex)!;
-          const sourceChain = accountChains[plan.chainIndex];
-
-          if (receipt == null) {
-            updateChainResult(i, { error: 'Receipt not found (timeout)' });
-            return;
-          }
-          if (!receipt.success) {
-            updateChainResult(i, { error: 'Execution failed' });
-            return;
-          }
-
-          updateChainResult(i, { txHash: receipt.receipt.transactionHash });
-
-          if (leg.type !== 'bridge') return;
-
-          try {
-            const depositId = extractDepositIdFromLogs(
-              receipt.receipt.logs,
-              sourceChain.spokePoolAddress,
-            );
-            legDeposits.set(i, { depositId, originChainId: sourceChain.chainId });
-            updateChainResult(i, { depositId, delivering: true });
-          } catch (e) {
-            updateChainResult(i, {
-              error: `Could not extract Across depositId: ${(e as Error).message}`,
-            });
-          }
-        });
-      });
-
-      await Promise.all(inclusionPromises);
-
-      if (legDeposits.size > 0) {
-        setStep('delivering');
-        await Promise.all(
-          Array.from(legDeposits.entries()).map(async ([i, { depositId, originChainId }]) => {
-            const status = await waitForDeposit(originChainId, depositId);
-            updateChainResult(i, {
-              delivering: false,
-              delivered: status.status === 'filled',
-              expired: status.status === 'expired',
-              fillTxHash: status.fillTxHash,
-            });
-          }),
-        );
-      }
-
-      setStep('success');
-      await fetchBalances();
+      submittedOpsRef.current = results.flatMap((r, i) =>
+        r.status === 'sent'
+          ? [{
+              resultIndex: i,
+              chainIndex: plans[i].chainIndex,
+              type: legs.find((l) => l.chainIndex === plans[i].chainIndex)!.type,
+              response: r.response,
+            }]
+          : [],
+      );
+      await trackOps(submittedOpsRef.current);
     } catch (err) {
       console.error('Transfer failed:', err);
       setError(err instanceof Error ? err.message : 'Transfer failed');
@@ -549,15 +581,19 @@ function TransferCard({ passkey }: { passkey: PasskeyLocalStorageFormat }) {
 
       {(step === 'pending' || step === 'delivering' || step === 'success') && (() => {
         const hasFailure = chainResults.some((r) => !!r.error);
+        const hasUnconfirmed = chainResults.some((r) => r.unconfirmed);
         const hasReturned = chainResults.some((r) => r.expired === true);
         const truncatedRecipient = `${recipient.slice(0, 6)}…${recipient.slice(-4)}`;
-        const fullySent = step === 'success' && !hasFailure && !hasReturned;
+        const fullySent = step === 'success' && !hasFailure && !hasReturned && !hasUnconfirmed;
 
         let heroVariant: 'spinner' | 'check' | 'none' = 'spinner';
         let heroHeadline = '';
         if (fullySent) {
           heroVariant = 'check';
           heroHeadline = `${formatTokenShort(parsedAmount!)} ${tokenSymbol} sent`;
+        } else if (step === 'success' && hasUnconfirmed) {
+          heroVariant = 'none';
+          heroHeadline = 'Not confirmed on every chain yet';
         } else if (step === 'success' && (hasFailure || hasReturned)) {
           heroVariant = 'none';
           heroHeadline = hasFailure
@@ -569,7 +605,7 @@ function TransferCard({ passkey }: { passkey: PasskeyLocalStorageFormat }) {
           heroHeadline = `Sending ${formatTokenShort(parsedAmount!)} ${tokenSymbol}`;
         }
 
-        const showRecipientSubline = !hasFailure && !hasReturned;
+        const showRecipientSubline = !hasFailure && !hasReturned && !hasUnconfirmed;
         const chainCount = chainResults.length;
 
         return (
@@ -609,7 +645,8 @@ function TransferCard({ passkey }: { passkey: PasskeyLocalStorageFormat }) {
                 {chainResults.map((result, i) => {
                   const chain = accountChains[result.chainIndex];
                   const leg = legs.find((l) => l.chainIndex === result.chainIndex);
-                  const isPending = result.userOpHash && !result.txHash && !result.error;
+                  const isUnconfirmed = result.unconfirmed === true;
+                  const isPending = result.userOpHash && !result.txHash && !result.error && !isUnconfirmed;
                   const isError = !!result.error;
                   const isBridge = result.type === 'bridge';
                   const isDelivering = isBridge && result.delivering;
@@ -619,12 +656,13 @@ function TransferCard({ passkey }: { passkey: PasskeyLocalStorageFormat }) {
                   const isLocalConfirmed = !isBridge && !!result.txHash;
 
                   let statusClass = '';
-                  if (isPending || isDelivering || isSourceConfirmedOnly) statusClass = 'pending';
+                  if (isPending || isUnconfirmed || isDelivering || isSourceConfirmedOnly) statusClass = 'pending';
                   else if (isLocalConfirmed || isDelivered) statusClass = 'success';
                   else if (isError || isExpired) statusClass = 'error';
 
                   let statusText = '';
                   if (isPending) statusText = 'Sending…';
+                  else if (isUnconfirmed) statusText = 'Unconfirmed';
                   else if (isLocalConfirmed) statusText = 'Arrived';
                   else if (isDelivering) statusText = 'Delivering…';
                   else if (isDelivered) statusText = 'Arrived';
@@ -663,6 +701,9 @@ function TransferCard({ passkey }: { passkey: PasskeyLocalStorageFormat }) {
                           )}
                         </span>
                       </div>
+                      {isUnconfirmed && (
+                        <code className="unconfirmed-hash">UserOp {result.userOpHash}</code>
+                      )}
                     </li>
                   );
                 })}
@@ -678,7 +719,21 @@ function TransferCard({ passkey }: { passkey: PasskeyLocalStorageFormat }) {
                     <span><strong>{chainCount}</strong> chain{chainCount > 1 ? 's' : ''}</span>
                   </div>
                 )}
-                <button className="primary-button tx-status-cta" onClick={handleReset}>
+                {hasUnconfirmed && (
+                  <>
+                    <p className="review-hint">
+                      The unconfirmed operation may still go through. Check it before sending again.
+                    </p>
+                    <button className="secondary-button" onClick={handleCheckAgain}>
+                      Check again
+                    </button>
+                  </>
+                )}
+                <button
+                  className="primary-button tx-status-cta"
+                  onClick={handleReset}
+                  disabled={hasUnconfirmed}
+                >
                   New transfer
                 </button>
               </>

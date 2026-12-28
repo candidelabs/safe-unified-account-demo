@@ -3,12 +3,13 @@ import {
 	SafeMultiChainSigAccountV1 as SafeAccount,
 	MetaTransaction,
 	SocialRecoveryModuleV1,
-	SocialRecoveryModuleGracePeriodSelectorV1
+	SocialRecoveryModuleGracePeriodSelectorV1,
+	type SendUseroperationResponse
 } from "abstractionkit";
 import { generatePrivateKey, privateKeyToAddress } from "viem/accounts";
 
 import { PasskeyLocalStorageFormat } from "../logic/passkeys";
-import { signAndSendMultiChainUserOps } from "../logic/userOp";
+import { signAndSendMultiChainUserOps, waitForReceipt, type MultiChainSendResult } from "../logic/userOp";
 import { getItem } from "../logic/storage";
 import { accountChains as chains } from "../logic/chains";
 import { ChainIcon } from "./ChainIcon";
@@ -20,6 +21,8 @@ interface ChainResult {
 	userOpHash?: string;
 	txHash?: string;
 	error?: string;
+	// Submitted, but no receipt yet: the op may still land.
+	unconfirmed?: boolean;
 }
 
 interface ActionSummary {
@@ -70,6 +73,8 @@ function AccountCard({ passkey }: { passkey: PasskeyLocalStorageFormat }) {
 	const [customAddress, setCustomAddress] = useState("");
 	const [showCustomInput, setShowCustomInput] = useState(false);
 	const [retrying, setRetrying] = useState(false);
+	const [checking, setChecking] = useState(false);
+	const responsesRef = useRef(new Map<number, SendUseroperationResponse>());
 	const lastTransactionsRef = useRef<MetaTransaction[][]>([]);
 
 	const accountAddress = getItem("accountAddress") as string;
@@ -133,6 +138,53 @@ function AccountCard({ passkey }: { passkey: PasskeyLocalStorageFormat }) {
 		fetchGuardians();
 	}, [fetchOwners, fetchGuardians]);
 
+	const updateChainResult = (i: number, patch: Partial<ChainResult>) => {
+		setChainResults((prev) => prev.map((r, j) => (j === i ? { ...r, ...patch } : r)));
+	};
+
+	// Wait for the submitted op on each given chain. Never rejects: a missing
+	// receipt marks only that chain unconfirmed.
+	const trackChains = (chainIndices: number[]) =>
+		Promise.all(
+			chainIndices.map(async (i) => {
+				const response = responsesRef.current.get(i);
+				if (!response) return;
+				const receipt = await waitForReceipt(response);
+				if (receipt == null) {
+					updateChainResult(i, { unconfirmed: true });
+				} else if (receipt.success) {
+					updateChainResult(i, { txHash: receipt.receipt.transactionHash });
+				} else {
+					updateChainResult(i, { error: "Execution failed" });
+				}
+			}),
+		);
+
+	// Record what was submitted on each targeted chain, then wait for inclusion.
+	const recordAndTrack = async (results: MultiChainSendResult[], chainIndices: number[]) => {
+		results.forEach((r, j) => {
+			const i = chainIndices[j];
+			if (r.status === "sent") {
+				responsesRef.current.set(i, r.response);
+				updateChainResult(i, { userOpHash: r.response.userOperationHash });
+			} else {
+				responsesRef.current.delete(i);
+				updateChainResult(i, { error: r.error });
+			}
+		});
+		await trackChains(chainIndices);
+	};
+
+	const handleCheckAgain = async () => {
+		const indices = chainResults.flatMap((r, i) => (r.unconfirmed ? [i] : []));
+		setChecking(true);
+		indices.forEach((i) => updateChainResult(i, { unconfirmed: false }));
+		await trackChains(indices);
+		setChecking(false);
+		await fetchOwners();
+		await fetchGuardians();
+	};
+
 	// Run a multichain op against a SUBSET of chains (defaults to all). The
 	// `buildTxs` callback receives only the targeted chain indices and must
 	// return one MetaTransaction[] per *targeted* chain (in the same order).
@@ -190,36 +242,7 @@ function AccountCard({ passkey }: { passkey: PasskeyLocalStorageFormat }) {
 		);
 
 		setStep("pending");
-		setChainResults((prev) => {
-			const next = [...prev];
-			results.forEach((r, j) => {
-				const i = chainIndices[j];
-				next[i] = r.status === "sent"
-					? { userOpHash: r.response.userOperationHash }
-					: { error: r.error };
-			});
-			return next;
-		});
-
-		const inclusionPromises = results.map((r, j) => {
-			if (r.status !== "sent") return Promise.resolve();
-			const i = chainIndices[j];
-			return r.response.included().then((receipt) => {
-				setChainResults((prev) => {
-					const next = [...prev];
-					if (receipt == null) {
-						next[i] = { ...next[i], error: "No receipt returned" };
-					} else if (receipt.success) {
-						next[i] = { ...next[i], txHash: receipt.receipt.transactionHash };
-					} else {
-						next[i] = { ...next[i], error: "Execution failed" };
-					}
-					return next;
-				});
-			});
-		});
-
-		await Promise.all(inclusionPromises);
+		await recordAndTrack(results, chainIndices);
 		setStep("success");
 		await fetchOwners();
 		await fetchGuardians();
@@ -274,38 +297,7 @@ function AccountCard({ passkey }: { passkey: PasskeyLocalStorageFormat }) {
 				safeAccount,
 			);
 
-			// Map results back to original chain indices
-			setChainResults((prev) => {
-				const next = [...prev];
-				results.forEach((r, j) => {
-					const i = failedIndices[j];
-					next[i] = r.status === "sent"
-						? { userOpHash: r.response.userOperationHash }
-						: { error: r.error };
-				});
-				return next;
-			});
-
-			// Wait for inclusion on successfully sent retries
-			const inclusionPromises = results.map((r, j) => {
-				if (r.status !== "sent") return Promise.resolve();
-				const i = failedIndices[j];
-				return r.response.included().then((receipt) => {
-					setChainResults((prev) => {
-						const next = [...prev];
-						if (receipt == null) {
-							next[i] = { ...next[i], error: "No receipt returned" };
-						} else if (receipt.success) {
-							next[i] = { ...next[i], txHash: receipt.receipt.transactionHash };
-						} else {
-							next[i] = { ...next[i], error: "Execution failed" };
-						}
-						return next;
-					});
-				});
-			});
-
-			await Promise.all(inclusionPromises);
+			await recordAndTrack(results, failedIndices);
 			await fetchOwners();
 			await fetchGuardians();
 		} catch (err) {
@@ -669,12 +661,13 @@ function AccountCard({ passkey }: { passkey: PasskeyLocalStorageFormat }) {
 	) => {
 		const chain = chains[chainIndex];
 		const isEmpty = !result.userOpHash && !result.txHash && !result.error;
-		const isPending = (result.userOpHash && !result.txHash && !result.error) || (isEmpty && retrying);
+		const isUnconfirmed = result.unconfirmed === true;
+		const isPending = (result.userOpHash && !result.txHash && !result.error && !isUnconfirmed) || (isEmpty && retrying);
 		const isSuccess = !!result.txHash;
 		const isError = !!result.error;
 
 		let statusClass = "";
-		if (isPending) statusClass = "pending";
+		if (isPending || isUnconfirmed) statusClass = "pending";
 		else if (isSuccess) statusClass = "success";
 		else if (isError) statusClass = "error";
 
@@ -685,10 +678,14 @@ function AccountCard({ passkey }: { passkey: PasskeyLocalStorageFormat }) {
 					<span className={`status-dot ${statusClass}`} />
 					<span>
 						{isPending && "Pending..."}
+						{isUnconfirmed && "Unconfirmed"}
 						{isSuccess && "Confirmed"}
 						{isError && result.error}
 					</span>
 				</div>
+				{isUnconfirmed && (
+					<code className="unconfirmed-hash">UserOp {result.userOpHash}</code>
+				)}
 				{isSuccess && result.txHash && (
 					<a
 						className="chain-track-link"
@@ -965,14 +962,29 @@ function AccountCard({ passkey }: { passkey: PasskeyLocalStorageFormat }) {
 					{step === "success" && (() => {
 						const failedCount = chainResults.filter((r) => r.error).length;
 						const succeededCount = chainResults.filter((r) => r.txHash).length;
+						const hasUnconfirmed = chainResults.some((r) => r.unconfirmed);
 						return (
 							<>
+								{(hasUnconfirmed || checking) && (
+									<>
+										<p className="review-hint">
+											The unconfirmed operation may still go through. Check it before making another change.
+										</p>
+										<button
+											className="secondary-button"
+											onClick={handleCheckAgain}
+											disabled={checking || retrying}
+										>
+											{checking ? "Checking..." : "Check again"}
+										</button>
+									</>
+								)}
 								{failedCount > 0 && (
 									<button
 										className="retry-button"
 										style={{ marginTop: "0.75rem" }}
 										onClick={handleRetryFailedChains}
-										disabled={retrying}
+										disabled={retrying || checking}
 									>
 										{retrying ? "Retrying..." : `Retry ${failedCount} failed chain${failedCount > 1 ? "s" : ""}`}
 									</button>
@@ -993,6 +1005,7 @@ function AccountCard({ passkey }: { passkey: PasskeyLocalStorageFormat }) {
 									className="primary-button"
 									style={{ marginTop: "1rem" }}
 									onClick={() => setStep("idle")}
+									disabled={hasUnconfirmed || checking || retrying}
 								>
 									Back to Account
 								</button>
