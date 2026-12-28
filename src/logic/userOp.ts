@@ -8,6 +8,7 @@ import {
   type CandidePaymasterContext,
   type GasPaymasterUserOperationOverrides,
   type SendUseroperationResponse,
+  type UserOperationReceiptResult,
   type UserOperationV9,
 } from 'abstractionkit';
 
@@ -139,4 +140,22 @@ async function signAndSendMultiChainUserOps(
   });
 }
 
-export { signAndSendMultiChainUserOps };
+/**
+ * Wait for a submitted op's receipt, or return null if its outcome is unknown.
+ *
+ * `included()` rejects on timeout (180s) and on RPC failure. The op has already
+ * been submitted, so neither means it failed: it can still land. Callers must
+ * show null as "unconfirmed", never as a failure that is safe to resend.
+ */
+async function waitForReceipt(
+  response: SendUseroperationResponse,
+): Promise<UserOperationReceiptResult> {
+  try {
+    return await response.included();
+  } catch (err) {
+    console.warn(`No receipt yet for ${response.userOperationHash}:`, err);
+    return null;
+  }
+}
+
+export { signAndSendMultiChainUserOps, waitForReceipt };
